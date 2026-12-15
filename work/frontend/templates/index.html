@@ -1,0 +1,235 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<title>Météo - Kafka / Spark / HDFS</title>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+<style>
+  body { font-family: Arial, sans-serif; margin: 0; background: #f3f4f6; color: #222; }
+  header { background: #1e3a5f; color: white; padding: 14px 24px; }
+  header h1 { margin: 0; font-size: 22px; }
+  nav a { color: #cfe0f5; margin-right: 16px; font-size: 14px; }
+  section { background: white; margin: 16px 24px; padding: 16px 20px; border-radius: 6px; }
+  h2 { margin-top: 0; font-size: 18px; }
+  .cartes { display: flex; flex-wrap: wrap; gap: 12px; }
+  .carte { border: 1px solid #ddd; border-radius: 6px; padding: 10px 14px; min-width: 190px; }
+  .carte .temp { font-size: 28px; font-weight: bold; }
+  .petit { color: #666; font-size: 13px; }
+  .level_0 { background: #d1fae5; } .level_1 { background: #fde68a; } .level_2 { background: #fca5a5; }
+  .badge { padding: 2px 6px; border-radius: 4px; font-size: 12px; }
+  table { border-collapse: collapse; width: 100%; font-size: 13px; }
+  th, td { border-bottom: 1px solid #e5e7eb; padding: 5px 8px; text-align: left; }
+  th { background: #f9fafb; }
+  .deux { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; }
+  .vide { color: #999; font-style: italic; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Météo temps réel et historique</h1>
+  <nav>
+    <a href="#temps-reel">Temps réel</a><a href="#logs">Logs HDFS</a><a href="#agregats">Agrégats</a>
+    <a href="#historique">Historique</a><a href="#anomalies">Anomalies</a>
+  </nav>
+</header>
+
+<section id="temps-reel">
+  <h2>Dernières mesures (weather_transformed) et écart à la normale du mois</h2>
+  <div class="cartes" id="cartes"></div>
+</section>
+
+<section id="logs">
+  <h2>Évolution des mesures (logs HDFS alerts.json)</h2>
+  <div class="deux">
+    <div><canvas id="g-temp"></canvas></div>
+    <div><canvas id="g-vent"></canvas></div>
+  </div>
+  <div class="deux" style="margin-top:20px">
+    <div><canvas id="g-niveaux"></canvas></div>
+    <div>
+      <h3>Code météo le plus fréquent par pays</h3>
+      <table id="t-codes"></table>
+    </div>
+  </div>
+</section>
+
+<section id="agregats">
+  <h2>Agrégats Spark sur fenêtres glissantes (weather_aggregates)</h2>
+  <table id="t-agregats"></table>
+</section>
+
+<section id="historique">
+  <h2>Historique sur 10 ans : records et profil saisonnier</h2>
+  <select id="choix-ville"></select>
+  <table id="t-records" style="margin:12px 0"></table>
+  <div class="deux">
+    <div><canvas id="g-profil-temp"></canvas></div>
+    <div><canvas id="g-profil-vent"></canvas></div>
+  </div>
+</section>
+
+<section id="anomalies">
+  <h2>Anomalies détectées (weather_anomalies)</h2>
+  <table id="t-anomalies"></table>
+</section>
+
+<script>
+const couleurs = ["#2563eb", "#dc2626", "#16a34a", "#9333ea", "#ea580c", "#0891b2", "#be185d", "#65a30d"];
+const MOIS = ["jan", "fév", "mar", "avr", "mai", "juin", "juil", "août", "sep", "oct", "nov", "déc"];
+const graphes = {};
+
+function graphe(id, config) {
+  if (graphes[id]) graphes[id].destroy();
+  graphes[id] = new Chart(document.getElementById(id), config);
+}
+
+function heure(t) {
+  return new Date(t).toLocaleString("fr-FR", {day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit"});
+}
+
+function tableau(id, entetes, lignes) {
+  const t = document.getElementById(id);
+  if (!lignes.length) {
+    t.innerHTML = '<tr><td class="vide">pas encore de données</td></tr>';
+    return;
+  }
+  t.innerHTML = "<tr>" + entetes.map(e => `<th>${e}</th>`).join("") + "</tr>" +
+    lignes.map(l => "<tr>" + l.map(c => `<td>${c ?? ""}</td>`).join("") + "</tr>").join("");
+}
+
+async function tempsReel() {
+  const data = await (await fetch("/api/temps_reel")).json();
+  const div = document.getElementById("cartes");
+  if (!data.length) { div.innerHTML = '<span class="vide">aucune mesure</span>'; return; }
+  div.innerHTML = data.map(m => {
+    let ecart = "";
+    if (m.temp_normale !== undefined) {
+      const d = (m.temperature - m.temp_normale).toFixed(1);
+      ecart = `<div class="petit">normale du mois : ${m.temp_normale} °C (écart ${d > 0 ? "+" : ""}${d})</div>`;
+    }
+    return `<div class="carte">
+      <b>${m.city}</b> <span class="petit">${m.country}</span>
+      <div class="temp">${m.temperature} °C</div>
+      <div>vent ${m.windspeed} m/s, rafales ${m.windgusts} m/s</div>
+      <div class="petit">${m.meteo}, humidité ${m.humidity} %</div>
+      ${ecart}
+      <div style="margin-top:6px">
+        <span class="badge ${m.wind_alert_level}">vent ${m.wind_alert_level}</span>
+        <span class="badge ${m.heat_alert_level}">chaleur ${m.heat_alert_level}</span>
+      </div>
+      <div class="petit">${heure(m.event_time)}</div>
+    </div>`;
+  }).join("");
+}
+
+function courbes(series, champ, titre) {
+  return {
+    type: "line",
+    data: {
+      datasets: Object.entries(series).map(([ville, pts], i) => ({
+        label: ville, borderColor: couleurs[i % couleurs.length], pointRadius: 0, borderWidth: 2,
+        data: pts.map(p => ({x: new Date(p.t).getTime(), y: p[champ]}))
+      }))
+    },
+    options: {
+      plugins: {title: {display: true, text: titre}},
+      scales: {x: {type: "linear", ticks: {callback: v => heure(v), maxTicksLimit: 8}}}
+    }
+  };
+}
+
+async function logs() {
+  const data = await (await fetch("/api/logs")).json();
+  graphe("g-temp", courbes(data.series, "temperature", "Température (°C)"));
+  graphe("g-vent", courbes(data.series, "vent", "Vitesse du vent (m/s)"));
+  const niveaux = ["level_0", "level_1", "level_2"];
+  graphe("g-niveaux", {
+    type: "bar",
+    data: {
+      labels: niveaux,
+      datasets: [
+        {label: "vent", backgroundColor: "#2563eb", data: niveaux.map(n => data.niveaux.vent[n] || 0)},
+        {label: "chaleur", backgroundColor: "#dc2626", data: niveaux.map(n => data.niveaux.chaleur[n] || 0)}
+      ]
+    },
+    options: {plugins: {title: {display: true, text: "Nombre de mesures par niveau d'alerte"}}}
+  });
+  tableau("t-codes", ["Pays", "Code", "Temps", "Mesures", "Sur"],
+    data.codes.map(c => [c.pays, c.code, c.libelle, c.nb, c.total]));
+}
+
+async function agregats() {
+  const data = await (await fetch("/api/agregats")).json();
+  tableau("t-agregats",
+    ["Début", "Fin", "Pays", "Ville", "Mesures", "T moy", "T min", "T max", "Vent moy", "Alertes vent", "Alertes chaleur", "Total"],
+    data.map(a => [heure(a.debut), heure(a.fin), a.country, a.city, a.nb_mesures, a.temp_moy, a.temp_min,
+                   a.temp_max, a.vent_moy, a.alertes_vent, a.alertes_chaleur, a.alertes_total]));
+}
+
+async function historique() {
+  const [pays, ville] = document.getElementById("choix-ville").value.split("|");
+  if (!ville) return;
+  const data = await (await fetch(`/api/historique/${encodeURIComponent(pays)}/${encodeURIComponent(ville)}`)).json();
+  const r = data.records;
+  tableau("t-records", ["Record", "Valeur", "Date"], r ? [
+    ["Jour le plus chaud", r.temperature_max + " °C", r.jour_plus_chaud],
+    ["Jour le plus froid", r.temperature_min + " °C", r.jour_plus_froid],
+    ["Rafale la plus forte", `${r.rafale_max_kmh} km/h (${r.rafale_max_ms} m/s)`, r.rafale_date],
+    ["Mois le plus pluvieux", r.pluie_mois_mm + " mm", r.mois_plus_pluvieux],
+    ["Période analysée", "", `${r.debut_donnees} → ${r.fin_donnees}`]
+  ] : []);
+  const p = data.profil;
+  graphe("g-profil-temp", {
+    type: "line",
+    data: {
+      labels: p.map(m => MOIS[m.month - 1]),
+      datasets: [
+        {label: "Q75", data: p.map(m => m.temp_q75), borderColor: "#fca5a5", pointRadius: 0, fill: "+1", backgroundColor: "rgba(252,165,165,0.25)"},
+        {label: "Q25", data: p.map(m => m.temp_q25), borderColor: "#fca5a5", pointRadius: 0},
+        {label: "moyenne", data: p.map(m => m.temp_mean), borderColor: "#dc2626", borderWidth: 3},
+        {label: "min", data: p.map(m => m.temp_min), borderColor: "#60a5fa", borderDash: [4, 4], pointRadius: 0},
+        {label: "max", data: p.map(m => m.temp_max), borderColor: "#b91c1c", borderDash: [4, 4], pointRadius: 0}
+      ]
+    },
+    options: {plugins: {title: {display: true, text: `Profil saisonnier de température - ${ville} (°C)`}}}
+  });
+  graphe("g-profil-vent", {
+    data: {
+      labels: p.map(m => MOIS[m.month - 1]),
+      datasets: [
+        {type: "bar", label: "vent moyen (m/s)", data: p.map(m => m.wind_mean), backgroundColor: "#93c5fd", yAxisID: "y"},
+        {type: "line", label: "probabilité d'alerte (%)", data: p.map(m => (m.alert_probability * 100).toFixed(1)),
+         borderColor: "#ea580c", yAxisID: "y1"}
+      ]
+    },
+    options: {
+      plugins: {title: {display: true, text: "Vent moyen et probabilité d'alerte par mois"}},
+      scales: {y: {position: "left"}, y1: {position: "right", min: 0, grid: {drawOnChartArea: false}}}
+    }
+  });
+}
+
+async function anomalies() {
+  const data = await (await fetch("/api/anomalies")).json();
+  tableau("t-anomalies", ["Heure", "Ville", "Pays", "Variable", "Observé", "Attendu", "Type"],
+    data.map(a => [heure(a.event_time), a.city, a.country, a.variable, a.observed_value, a.expected_value, a.anomaly_type]));
+}
+
+async function chargerVilles() {
+  const villes = await (await fetch("/api/villes")).json();
+  const select = document.getElementById("choix-ville");
+  select.innerHTML = villes.map(v => `<option value="${v.pays}|${v.ville}">${v.ville} (${v.pays})</option>`).join("");
+  select.onchange = historique;
+  historique();
+}
+
+function rafraichir() {
+  tempsReel(); logs(); agregats(); anomalies();
+}
+
+chargerVilles();
+rafraichir();
+setInterval(rafraichir, 30000);
+</script>
+</body>
+</html>
